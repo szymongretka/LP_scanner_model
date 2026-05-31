@@ -1,0 +1,26 @@
+<annotation>
+	<folder>data</folder>
+	<filename>tab39.jpeg</filename>
+	<path>C:\Users\szymo\AndroidStudioProjects\TutorialApp\test label image\windows_v1.8.1\data\tab39.jpeg</path>
+	<source>
+		<database>Unknown</database>
+	</source>
+	<size>
+		<width>639</width>
+		<height>651</height>
+		<depth>3</depth>
+	</size>
+	<segmented>0</segmented>
+	<object>
+		<name>license_plate</name>
+		<pose>Unspecified</pose>
+		<truncated>0</truncated>
+		<difficult>0</difficult>
+		<bndbox>
+			<xmin>222</xmin>
+			<ymin>409</ymin>
+			<xmax>357</xmax>
+			<ymax>448</ymax>
+		</bndbox>
+	</object>
+</annotation>

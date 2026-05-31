@@ -1,0 +1,26 @@
+<annotation>
+	<folder>test label image</folder>
+	<filename>tab12.jpeg</filename>
+	<path>C:\Users\szymo\AndroidStudioProjects\TutorialApp\test label image\tab12.jpeg</path>
+	<source>
+		<database>Unknown</database>
+	</source>
+	<size>
+		<width>300</width>
+		<height>168</height>
+		<depth>3</depth>
+	</size>
+	<segmented>0</segmented>
+	<object>
+		<name>license_plate</name>
+		<pose>Unspecified</pose>
+		<truncated>0</truncated>
+		<difficult>0</difficult>
+		<bndbox>
+			<xmin>136</xmin>
+			<ymin>105</ymin>
+			<xmax>166</xmax>
+			<ymax>116</ymax>
+		</bndbox>
+	</object>
+</annotation>

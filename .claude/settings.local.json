@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(find:*)",
+      "WebFetch(domain:ai.google.dev)",
+      "WebFetch(domain:github.com)",
+      "WebSearch",
+      "Bash(pip install:*)",
+      "Bash(pip --version:*)",
+      "Bash(pip show:*)",
+      "Bash(python main.py:*)",
+      "Bash(python -c:*)",
+      "Bash(ls /c/Users/szymo/PycharmProjects/PythonProject/*.py)",
+      "Bash(.venv/Scripts/python:*)"
+    ]
+  }
+}
