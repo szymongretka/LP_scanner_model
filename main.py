@@ -33,6 +33,14 @@ LABEL_NAME = "license_plate"
 EPOCHS = 300
 BATCH_SIZE = 4
 LEARNING_RATE = 1e-3
+# Inflate every ground-truth box by this fraction of its size before training so
+# the model learns to predict a box that fully encloses the plate (the bare head
+# regresses a tight core and undershoots).  Set generously: the head reaches only
+# part-way to its target, so a chunk of this margin is absorbed by that
+# undershoot — net predicted box ends up modestly larger than the true plate.
+# Baked into the model here so no post-processing margin is needed at inference
+# / on Android.
+TARGET_BOX_MARGIN = 0.30
 
 
 # ---------------------------------------------------------------------------
@@ -127,8 +135,26 @@ def load_dataset():
                 (ymax * scale + pad_y) / INPUT_SIZE,
                 (xmax * scale + pad_x) / INPUT_SIZE,
             ])
-        # Take first box (each image has one license plate)
-        box = norm_boxes[0] if norm_boxes else [0, 0, 0, 0]
+        # Select the largest-area box as the single training target.
+        # Many images contain several plates (distant cars / parked rows); this
+        # model is a single-object regressor, so always supervising it with the
+        # most prominent (closest) plate keeps the target consistent and avoids
+        # mushy, oversized predictions that try to straddle multiple plates.
+        if norm_boxes:
+            areas = [(xmax - xmin) * (ymax - ymin)
+                     for (xmin, ymin, xmax, ymax) in boxes]
+            box = norm_boxes[int(np.argmax(areas))]
+            # Inflate target by TARGET_BOX_MARGIN so the model learns a box that
+            # fully encloses the plate rather than its tight core.
+            ymn, xmn, ymx, xmx = box
+            mh = (ymx - ymn) * TARGET_BOX_MARGIN
+            mw = (xmx - xmn) * TARGET_BOX_MARGIN
+            box = [
+                max(ymn - mh, 0.0), max(xmn - mw, 0.0),
+                min(ymx + mh, 1.0), min(xmx + mw, 1.0),
+            ]
+        else:
+            box = [0, 0, 0, 0]
 
         if stem in train_stems:
             train_imgs.append(img)
@@ -270,13 +296,11 @@ def build_model():
     x = tf.keras.layers.Dense(128, activation="relu")(x)
     x = tf.keras.layers.Dropout(0.2)(x)
 
-    # Predict [cy, cx, h, w].  Centre (cy, cx) uses sigmoid → [0, 1].
-    # Size (h, w) uses sigmoid × 1.5 → [0, 1.5] so the model can represent
-    # large boxes (nearly full-image plates) without hitting sigmoid saturation.
+    # Predict [cy, cx, h, w].  Centre (cy, cx) and size (h, w) both use sigmoid
+    # → [0, 1].  Plates occupy at most ~15% of the frame, so a [0, 1] size range
+    # is ample; an inflated range only biases the head toward large boxes.
     cxcy = tf.keras.layers.Dense(2, activation="sigmoid")(x)
-    hw = tf.keras.layers.Lambda(lambda t: t * 1.5)(
-        tf.keras.layers.Dense(2, activation="sigmoid")(x)
-    )
+    hw = tf.keras.layers.Dense(2, activation="sigmoid")(x)
     raw_output = tf.keras.layers.Concatenate(name="boxes_raw")([cxcy, hw])
 
     # Convert [cy, cx, h, w] → [ymin, xmin, ymax, xmax]

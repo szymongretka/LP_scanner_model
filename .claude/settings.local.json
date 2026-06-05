@@ -11,7 +11,8 @@
       "Bash(python main.py:*)",
       "Bash(python -c:*)",
       "Bash(ls /c/Users/szymo/PycharmProjects/PythonProject/*.py)",
-      "Bash(.venv/Scripts/python:*)"
+      "Bash(.venv/Scripts/python:*)",
+      "PowerShell(Out-File *)"
     ]
   }
 }

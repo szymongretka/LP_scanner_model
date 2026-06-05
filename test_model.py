@@ -90,11 +90,8 @@ def draw_detections(image_bgr: np.ndarray, boxes: np.ndarray,
         x2 = int((xmax_n * INPUT_SIZE - pad_x) / scale)
         y2 = int((ymax_n * INPUT_SIZE - pad_y) / scale)
 
-        # Expand box by 10% to compensate for sigmoid under-prediction
-        dx = int((x2 - x1) * 0.10)
-        dy = int((y2 - y1) * 0.10)
-        x1, y1 = max(x1 - dx, 0), max(y1 - dy, 0)
-        x2, y2 = min(x2 + dx, orig_w), min(y2 + dy, orig_h)
+        x1, y1 = max(x1, 0), max(y1, 0)
+        x2, y2 = min(x2, orig_w), min(y2, orig_h)
 
         cv2.rectangle(result, (x1, y1), (x2, y2), (0, 255, 0), 3)
 
