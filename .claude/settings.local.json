@@ -12,7 +12,8 @@
       "Bash(python -c:*)",
       "Bash(ls /c/Users/szymo/PycharmProjects/PythonProject/*.py)",
       "Bash(.venv/Scripts/python:*)",
-      "PowerShell(Out-File *)"
+      "PowerShell(Out-File *)",
+      "Bash(findstr /V \"WARNING I tensorflow oneDNN TF-TRT cuda\")"
     ]
   }
 }

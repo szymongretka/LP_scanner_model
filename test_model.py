@@ -116,14 +116,21 @@ def process_image(interp: tf.lite.Interpreter, image_path: str,
     tensor, scale, pad_x, pad_y = preprocess(img)
     boxes, scores = run_inference(interp, tensor)
 
-    best_score = float(scores[0]) if len(scores) > 0 else 0.0
-    best_box   = boxes[0] if len(boxes) > 0 else [0, 0, 0, 0]
-    ymin_n, xmin_n, ymax_n, xmax_n = best_box
-    x1 = int((xmin_n * INPUT_SIZE - pad_x) / scale)
-    y1 = int((ymin_n * INPUT_SIZE - pad_y) / scale)
-    x2 = int((xmax_n * INPUT_SIZE - pad_x) / scale)
-    y2 = int((ymax_n * INPUT_SIZE - pad_y) / scale)
-    print(f"  score={best_score:.4f}  box=[x1={x1}, y1={y1}, x2={x2}, y2={y2}]")
+    # Report every detection above the display threshold (multi-plate model).
+    n_kept = 0
+    for box, score in zip(boxes, scores):
+        if float(score) < score_threshold:
+            continue
+        ymin_n, xmin_n, ymax_n, xmax_n = box
+        x1 = int((xmin_n * INPUT_SIZE - pad_x) / scale)
+        y1 = int((ymin_n * INPUT_SIZE - pad_y) / scale)
+        x2 = int((xmax_n * INPUT_SIZE - pad_x) / scale)
+        y2 = int((ymax_n * INPUT_SIZE - pad_y) / scale)
+        print(f"  det score={float(score):.4f}  box=[x1={x1}, y1={y1}, x2={x2}, y2={y2}]")
+        n_kept += 1
+    if n_kept == 0:
+        top = float(scores[0]) if len(scores) > 0 else 0.0
+        print(f"  no detections above {score_threshold:.2f} (top score={top:.4f})")
 
     annotated = draw_detections(img, boxes, scores, scale, pad_x, pad_y,
                                 score_threshold)
