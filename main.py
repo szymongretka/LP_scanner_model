@@ -35,16 +35,25 @@ EXPORT_DIR = os.path.join(PROJECT_DIR, "exported_model")
 
 SEED = 42
 TRAIN_RATIO = 0.8  # 80% train / 20% val — enables EarlyStopping on real val data
-INPUT_SIZE = 256
+# Model input resolution. Raised 256→512 (coordinated MODEL_CONTRACT change: the
+# Android side must letterbox to 512 as well) so small/distant plates — the
+# dominant case when reading cars tens of metres away — land on enough pixels to
+# be resolved. At 256, 57% of annotated plates were <16 px wide and 18% sub-cell
+# (<8 px); at 512 they shift into the learnable 16–48 px range. ~4× the inference
+# cost of 256.
+INPUT_SIZE = 512
 NUM_CLASSES = 1  # license_plate
 LABEL_NAME = "license_plate"
 EPOCHS = 300
-BATCH_SIZE = 8
+BATCH_SIZE = 8  # if the GPU OOMs at 512×512, lower to 4
 LEARNING_RATE = 1e-3
-# Detection grid resolution. The backbone is 8x8 for 256x256 input; we upsample
-# ×4 (fused with a stride-8 skip) to 32x32 = 8 px/cell so small/distant plates
-# span resolvable cells.  Each cell predicts one candidate box.
-GRID = 32
+# Detection grid resolution. The backbone is 16x16 for 512x512 input; we upsample
+# ×4 (fused with a stride-8 skip) to 64x64 = 8 px/cell so small/distant plates
+# span resolvable cells.  Each cell predicts one candidate box. GRID scales with
+# INPUT_SIZE to hold 8 px/cell — the tuned sweet spot. (GRID=64 at the OLD 256
+# input previously failed via 4× worse fg/bg imbalance; at 512 each plate is 2×
+# larger too, so the positive/negative-cell ratio is preserved.)
+GRID = 64
 # Max detections returned by the exported model (after IoU-NMS).
 MAX_DETECTIONS = 10
 # IoU-NMS settings used in the exported graph to merge the many overlapping
@@ -59,6 +68,15 @@ EXPORT_SCORE_THRESH = 0.2
 # Small safety margin baked into the training target boxes so the predicted box
 # fully encloses the plate rather than its tight text core.
 TARGET_BOX_MARGIN = 0.05
+# Plates smaller than this (in input pixels, expressed as a fraction of
+# INPUT_SIZE) are too low-resolution to localise or read. Their cells are marked
+# IGNORE in the targets — excluded from the objectness loss (counted as neither a
+# positive nor background) — so the model neither learns to fire on tiny dark
+# smudges (the main source of the "random fragment" false positives) nor is
+# penalised for missing them. ~9% of annotated plates fall below this at 512.
+IGNORE_MIN_W = 12.0 / INPUT_SIZE
+IGNORE_MIN_H = 4.0 / INPUT_SIZE
+IGNORE_VALUE = -1.0  # sentinel written into the score target for ignored cells
 # Centre sampling (FCOS): a cell is positive only if its centre is within this
 # many cells of the GT box centre (in addition to being inside the box). This
 # restricts supervision to cells that can localise the box well — cutting the
@@ -309,17 +327,29 @@ def augment_single(img, boxes):
 
 
 def augment_batch(images, boxes_list, multiplier=15):
-    """Generate multiplier * len(images) augmented samples + originals."""
-    aug_images = list(images)
+    """Generate multiplier * len(images) augmented samples + originals.
+
+    Fills a single pre-allocated array rather than building a Python list and
+    calling np.array() on it — at 512×512 the batch is ~4 GB, and the list route
+    briefly holds two copies (~8 GB peak) which can OOM the host before training
+    even starts. Augmentation order (hence the RNG sequence) is unchanged, so the
+    result is identical and still deterministic.
+    """
+    n = len(images)
+    h, w = images.shape[1], images.shape[2]
+    out = np.empty((n * (1 + multiplier), h, w, 3), dtype=np.float32)
+    out[:n] = images
     aug_boxes = [b.copy() for b in boxes_list]
 
+    write = n
     for img, boxes in zip(images, boxes_list):
         for _ in range(multiplier):
             a_img, a_box = augment_single(img.copy(), boxes.copy())
-            aug_images.append(a_img)
+            out[write] = a_img
             aug_boxes.append(a_box)
+            write += 1
 
-    return np.array(aug_images), aug_boxes
+    return out, aug_boxes
 
 
 # ---------------------------------------------------------------------------
@@ -337,8 +367,14 @@ def build_targets(boxes_list, grid=GRID):
     *smaller* box wins (assigned last), so small plates aren't swallowed by
     large ones.
 
+    Plates too small to localise/read (below IGNORE_MIN_W/H) are marked IGNORE
+    (score = IGNORE_VALUE = -1) instead of positive: their cells are dropped from
+    the objectness loss so tiny/unresolvable plates neither train false positives
+    nor are counted as misses.
+
     Returns:
-        score_t — [N, grid, grid, 1] objectness (1.0 at positive cells, else 0)
+        score_t — [N, grid, grid, 1] objectness (1.0 at positive cells,
+                  -1.0 at ignored cells, else 0)
         box_t   — [N, grid, grid, 4] GT box at each positive cell
                   (0 elsewhere; positive cells = box area > 0)
     """
@@ -366,6 +402,13 @@ def build_targets(boxes_list, grid=GRID):
                 ci = int(np.clip((ymin + ymax) / 2 * grid, 0, grid - 1))
                 cj = int(np.clip((xmin + xmax) / 2 * grid, 0, grid - 1))
                 mask[ci, cj] = True
+            if (xmax - xmin) < IGNORE_MIN_W or (ymax - ymin) < IGNORE_MIN_H:
+                # Too small to localise/read → IGNORE these cells (drop from the
+                # objectness loss). Only touch cells still marked background so a
+                # real positive from a larger overlapping plate is never lost.
+                bg = mask & (score_t[k, :, :, 0] == 0.0)
+                score_t[k, :, :, 0][bg] = IGNORE_VALUE
+                continue
             score_t[k, :, :, 0][mask] = 1.0
             box_t[k][mask] = [ymin, xmin, ymax, xmax]
 
@@ -405,7 +448,7 @@ def _decode_boxes(geo):
 
 
 def build_model():
-    """MobileNetV2 backbone + 32x32 per-cell detection head.
+    """MobileNetV2 backbone + 64x64 per-cell detection head (at 512x512 input).
 
     Outputs (named, for the loss dict):
       score — [B, G, G, 1] sigmoid objectness heatmap
@@ -421,23 +464,23 @@ def build_model():
     for layer in backbone.layers[:100]:
         layer.trainable = False
 
-    x = backbone.output  # [B, 8, 8, 1280]
+    x = backbone.output  # [B, 16, 16, 1280]
     x = tf.keras.layers.Conv2D(256, 3, padding="same", activation="relu")(x)
     x = tf.keras.layers.BatchNormalization()(x)
     x = tf.keras.layers.Conv2D(128, 3, padding="same", activation="relu")(x)
-    feat = tf.keras.layers.BatchNormalization()(x)  # [B, 8, 8, 128]
+    feat = tf.keras.layers.BatchNormalization()(x)  # [B, 16, 16, 128]
 
     # Mini-FPN: fuse deep semantics (×4 upsample) with a stride-8 skip so the
-    # 32x32 map carries real high-resolution detail (8 px/cell) — essential for
+    # 64x64 map carries real high-resolution detail (8 px/cell) — essential for
     # localising small/distant plates that span only a couple of cells.
-    skip = backbone.get_layer("block_6_expand_relu").output  # [B, 32, 32, 192]
+    skip = backbone.get_layer("block_6_expand_relu").output  # [B, 64, 64, 192]
     deep_up = tf.keras.layers.UpSampling2D(size=4, interpolation="bilinear")(feat)
     skip_red = tf.keras.layers.Conv2D(64, 1, activation="relu")(skip)
     fused = tf.keras.layers.Concatenate()([deep_up, skip_red])
     fused = tf.keras.layers.Conv2D(128, 3, padding="same", activation="relu")(fused)
     fused = tf.keras.layers.BatchNormalization()(fused)
     fused = tf.keras.layers.Conv2D(128, 3, padding="same", activation="relu")(fused)
-    fused = tf.keras.layers.BatchNormalization()(fused)  # [B, 32, 32, 128]
+    fused = tf.keras.layers.BatchNormalization()(fused)  # [B, 64, 64, 128]
 
     # Objectness heatmap. Bias init negative so early training starts with low
     # scores (most cells are background) — stabilises the focal loss.
@@ -474,7 +517,9 @@ def focal_loss(y_true, y_pred):
     import tensorflow as tf
     y_pred = tf.clip_by_value(y_pred, 1e-4, 1.0 - 1e-4)
     pos_inds = tf.cast(tf.equal(y_true, 1.0), tf.float32)
-    neg_inds = 1.0 - pos_inds
+    # Ignore cells carry a sentinel (IGNORE_VALUE = -1): they are neither positive
+    # nor background, so tiny/unresolvable plates drop out of the objectness loss.
+    neg_inds = tf.cast(tf.equal(y_true, 0.0), tf.float32)
     neg_weights = tf.pow(1.0 - y_true, 4.0)
 
     pos_loss = tf.math.log(y_pred) * tf.pow(1.0 - y_pred, 2.0) * pos_inds
@@ -548,9 +593,23 @@ def masked_iou(y_true, y_pred):
 # Train
 # ---------------------------------------------------------------------------
 
+def _set_global_seeds(seed=SEED):
+    """Seed Python / NumPy / TensorFlow for a reproducible, deterministic export.
+
+    The MODEL_CONTRACT requires a deterministic export (stały seed). Previously
+    only `random` was seeded (in load_dataset); augmentation noise (np.random)
+    and TF weight init were not, so retrains — and the exported weights — were not
+    reproducible. `set_random_seed` seeds all three RNGs together.
+    """
+    import tensorflow as tf
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    tf.keras.utils.set_random_seed(seed)
+
+
 def train():
     import tensorflow as tf
 
+    _set_global_seeds()
     print("\n=== Loading data ===")
     train_imgs, train_boxes, val_imgs, val_boxes = load_dataset()
 

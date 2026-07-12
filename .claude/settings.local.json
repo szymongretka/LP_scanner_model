@@ -13,7 +13,14 @@
       "Bash(ls /c/Users/szymo/PycharmProjects/PythonProject/*.py)",
       "Bash(.venv/Scripts/python:*)",
       "PowerShell(Out-File *)",
-      "Bash(findstr /V \"WARNING I tensorflow oneDNN TF-TRT cuda\")"
+      "Bash(findstr /V \"WARNING I tensorflow oneDNN TF-TRT cuda\")",
+      "Bash(python \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/a45e8325-0a59-48ad-b700-8a92f7461683/scratchpad/analyze_boxes.py\")",
+      "Bash(python \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/a45e8325-0a59-48ad-b700-8a92f7461683/scratchpad/analyze2.py\")",
+      "Bash(python test_model.py)",
+      "Bash(python \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/a45e8325-0a59-48ad-b700-8a92f7461683/scratchpad/analyze512.py\")",
+      "Bash(python \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/a45e8325-0a59-48ad-b700-8a92f7461683/scratchpad/smoke.py\")",
+      "Bash(grep -vE \"^\\\\s*$\")",
+      "Bash(PYTHONPATH=\"C:/Users/szymo/PycharmProjects/PythonProject\" python \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/a45e8325-0a59-48ad-b700-8a92f7461683/scratchpad/smoke.py\")"
     ]
   }
 }

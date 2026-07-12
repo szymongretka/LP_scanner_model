@@ -17,14 +17,14 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(PROJECT_DIR, "exported_model", "model.tflite")
 TEST_DIR = os.path.join(PROJECT_DIR, "data", "test")
 OUTPUT_DIR = os.path.join(PROJECT_DIR, "data", "test_results")
-INPUT_SIZE = 256
-# Display/keep threshold. The model's real plates score high (>=0.89 on the
-# test set) while false positives (badges, road, etc.) top out around ~0.75, so
-# a threshold in that gap cleanly separates them. The exported model still emits
-# everything above its in-graph floor (EXPORT_SCORE_THRESH=0.2); this is the
-# visualisation/keep cutoff. On Android, set MediaPipe ObjectDetector's score
-# threshold to a similar value.
-DISPLAY_THRESHOLD = 0.8
+INPUT_SIZE = 512  # must match main.py (coordinated with the Android letterbox size)
+# Display/keep threshold. Real plates score high while false positives (badges,
+# road, text) score lower, so a threshold in the gap separates them. The exported
+# model still emits everything above its in-graph floor (EXPORT_SCORE_THRESH=0.2);
+# this is the visualisation/keep cutoff. RE-DERIVE after every retrain with
+# inspect_model.py (the score distribution shifts) and set the Android threshold
+# to the same value.
+DISPLAY_THRESHOLD = 0.64
 
 
 def load_interpreter(model_path: str) -> tf.lite.Interpreter:
@@ -79,7 +79,7 @@ def draw_detections(image_bgr: np.ndarray, boxes: np.ndarray,
                     score_threshold: float = 0.3) -> np.ndarray:
     """Draw bounding boxes on the original image, reversing letterbox transform.
 
-    Boxes from the model are normalised to [0,1] in the letterboxed 256×256
+    Boxes from the model are normalised to [0,1] in the letterboxed INPUT_SIZE
     space.  We convert them back to original pixel coordinates:
         x_orig = (x_norm * INPUT_SIZE - pad_x) / scale
         y_orig = (y_norm * INPUT_SIZE - pad_y) / scale
