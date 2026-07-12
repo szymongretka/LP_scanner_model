@@ -1,0 +1,26 @@
+<annotation>
+	<folder>data</folder>
+	<filename>tab99.jpeg</filename>
+	<path>C:\Users\szymo\PycharmProjects\PythonProject\data\windows_v1.8.1\data\tab99.jpeg</path>
+	<source>
+		<database>Unknown</database>
+	</source>
+	<size>
+		<width>1045</width>
+		<height>586</height>
+		<depth>3</depth>
+	</size>
+	<segmented>0</segmented>
+	<object>
+		<name>license_plate</name>
+		<pose>Unspecified</pose>
+		<truncated>0</truncated>
+		<difficult>0</difficult>
+		<bndbox>
+			<xmin>368</xmin>
+			<ymin>437</ymin>
+			<xmax>478</xmax>
+			<ymax>475</ymax>
+		</bndbox>
+	</object>
+</annotation>

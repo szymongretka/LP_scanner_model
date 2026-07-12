@@ -18,6 +18,13 @@ MODEL_PATH = os.path.join(PROJECT_DIR, "exported_model", "model.tflite")
 TEST_DIR = os.path.join(PROJECT_DIR, "data", "test")
 OUTPUT_DIR = os.path.join(PROJECT_DIR, "data", "test_results")
 INPUT_SIZE = 256
+# Display/keep threshold. The model's real plates score high (>=0.89 on the
+# test set) while false positives (badges, road, etc.) top out around ~0.75, so
+# a threshold in that gap cleanly separates them. The exported model still emits
+# everything above its in-graph floor (EXPORT_SCORE_THRESH=0.2); this is the
+# visualisation/keep cutoff. On Android, set MediaPipe ObjectDetector's score
+# threshold to a similar value.
+DISPLAY_THRESHOLD = 0.8
 
 
 def load_interpreter(model_path: str) -> tf.lite.Interpreter:
@@ -106,7 +113,7 @@ def draw_detections(image_bgr: np.ndarray, boxes: np.ndarray,
 
 
 def process_image(interp: tf.lite.Interpreter, image_path: str,
-                  score_threshold: float = 0.3) -> str:
+                  score_threshold: float = DISPLAY_THRESHOLD) -> str:
     """Run detection on one image, save annotated result, return output path."""
     img = cv2.imread(image_path)
     if img is None:
