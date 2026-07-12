@@ -1,10 +1,18 @@
-"""Train a license plate detection model and export as MediaPipe-compatible TFLite.
+"""Train a multi-object license plate detector and export as MediaPipe-compatible TFLite.
 
-Since mediapipe-model-maker has unresolvable dependency conflicts on Windows,
-this script:
-  1. Trains an SSD-style detector (MobileNetV2 backbone) with Keras
-  2. Converts to TFLite with float16 quantization
-  3. Adds MediaPipe ObjectDetector metadata via monkey-patched mediapipe writer
+Anchor-free, dense FCOS-style single-class detector:
+  1. MobileNetV2 backbone + a 32x32 detection feature map (mini-FPN).
+  2. Per-cell head: objectness + box geometry; every cell inside a plate is a
+     positive that regresses that plate's box (robust on small datasets — a big
+     plate gives many positive cells, not one fragile centre peak).
+  3. On-device decode uses IoU-NMS (non_max_suppression_padded) + gather — all
+     TFLite *builtin* ops, so the exported model runs in MediaPipe
+     ObjectDetector on Android with no Flex/SELECT_TF_OPS dependency.
+
+The model emits the 4 SSD-style output tensors MediaPipe expects
+(boxes [1,N,4], classes [1,N], scores [1,N], num_detections [1]); unlike the
+previous single-box regressor it can return several plates per image, each
+sized from its own local cell response instead of one global scale factor.
 """
 
 import os
@@ -31,16 +39,39 @@ INPUT_SIZE = 256
 NUM_CLASSES = 1  # license_plate
 LABEL_NAME = "license_plate"
 EPOCHS = 300
-BATCH_SIZE = 4
+BATCH_SIZE = 8
 LEARNING_RATE = 1e-3
-# Inflate every ground-truth box by this fraction of its size before training so
-# the model learns to predict a box that fully encloses the plate (the bare head
-# regresses a tight core and undershoots).  Set generously: the head reaches only
-# part-way to its target, so a chunk of this margin is absorbed by that
-# undershoot — net predicted box ends up modestly larger than the true plate.
-# Baked into the model here so no post-processing margin is needed at inference
-# / on Android.
-TARGET_BOX_MARGIN = 0.30
+# Detection grid resolution. The backbone is 8x8 for 256x256 input; we upsample
+# ×4 (fused with a stride-8 skip) to 32x32 = 8 px/cell so small/distant plates
+# span resolvable cells.  Each cell predicts one candidate box.
+GRID = 32
+# Max detections returned by the exported model (after IoU-NMS).
+MAX_DETECTIONS = 10
+# IoU-NMS settings used in the exported graph to merge the many overlapping
+# per-cell boxes a single plate produces (dense FCOS-style supervision). With
+# centre sampling (below) the per-plate boxes agree closely, so a moderate
+# threshold merges same-plate duplicates while keeping genuinely separate
+# nearby plates apart.
+NMS_IOU_THRESH = 0.4
+# Candidate score floor for NMS; MediaPipe / test_model apply their own (higher)
+# display threshold on top.
+EXPORT_SCORE_THRESH = 0.2
+# Small safety margin baked into the training target boxes so the predicted box
+# fully encloses the plate rather than its tight text core.
+TARGET_BOX_MARGIN = 0.05
+# Centre sampling (FCOS): a cell is positive only if its centre is within this
+# many cells of the GT box centre (in addition to being inside the box). This
+# restricts supervision to cells that can localise the box well — cutting the
+# mislocated / duplicate boxes that edge cells otherwise produce. Small plates
+# (a couple of cells wide) are bounded by the box itself, so they keep their
+# positives; large plates get a tight central cluster instead of a full sheet.
+CENTER_SAMPLING_RADIUS = 1.5
+# How far (in cells) a cell may shift its predicted box centre from its own
+# centre. MUST be >= CENTER_SAMPLING_RADIUS, otherwise off-centre positive cells
+# physically cannot reach the true plate centre and emit a shifted box (which,
+# if it wins NMS, mislocates the detection). Set a little above the radius so
+# every positive cell can express the exact centre with margin.
+OFFSET_CELLS = 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -67,8 +98,9 @@ def letterbox_image(img_rgb: np.ndarray, target_size: int):
     canvas[pad_y:pad_y + new_h, pad_x:pad_x + new_w] = resized
     return canvas, scale, pad_x, pad_y
 
+
 def parse_voc_xml(xml_path):
-    """Return (filename, [(xmin, ymin, xmax, ymax), ...]) from Pascal VOC XML."""
+    """Return (filename, w, h, [(xmin, ymin, xmax, ymax), ...]) from Pascal VOC XML."""
     tree = ET.parse(xml_path)
     root = tree.getroot()
     filename = root.find("filename").text
@@ -87,8 +119,24 @@ def parse_voc_xml(xml_path):
     return filename, w, h, boxes
 
 
+def _inflate_box(box, margin):
+    """Grow a normalised [ymin, xmin, ymax, xmax] box by `margin` of its size."""
+    ymn, xmn, ymx, xmx = box
+    mh = (ymx - ymn) * margin
+    mw = (xmx - xmn) * margin
+    return [
+        max(ymn - mh, 0.0), max(xmn - mw, 0.0),
+        min(ymx + mh, 1.0), min(xmx + mw, 1.0),
+    ]
+
+
 def load_dataset():
-    """Load all images + annotations, return split into train/val."""
+    """Load all images + annotations, return split into train/val.
+
+    Boxes are returned as a *list of arrays* (one [K, 4] per image) — every
+    annotated plate is kept (not just the largest) so the per-cell detector
+    learns to find multiple plates, including small/distant ones.
+    """
     stems = sorted(
         os.path.splitext(f)[0]
         for f in os.listdir(DATA_IMG_DIR)
@@ -106,7 +154,6 @@ def load_dataset():
     val_imgs, val_boxes = [], []
 
     for stem in stems:
-        # Find image file
         img_path = None
         for f in os.listdir(DATA_IMG_DIR):
             if os.path.splitext(f)[0] == stem:
@@ -120,157 +167,249 @@ def load_dataset():
 
         img = cv2.imread(img_path)
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        # Letterbox: preserve aspect ratio, pad to square
         img, scale, pad_x, pad_y = letterbox_image(img, INPUT_SIZE)
-        # MobileNetV2 expects [-1, 1] range: (pixel / 127.5) - 1
+        # MobileNetV2 expects [-1, 1]: (pixel / 127.5) - 1
         img = img.astype(np.float32) / 127.5 - 1.0
 
-        # Normalize boxes to [0, 1] as [ymin, xmin, ymax, xmax] (TF convention)
-        # Account for letterbox scale and padding offsets
+        # Normalise every box to [0, 1] as [ymin, xmin, ymax, xmax], accounting
+        # for letterbox scale + padding, then inflate by the safety margin.
         norm_boxes = []
         for xmin, ymin, xmax, ymax in boxes:
-            norm_boxes.append([
+            b = [
                 (ymin * scale + pad_y) / INPUT_SIZE,
                 (xmin * scale + pad_x) / INPUT_SIZE,
                 (ymax * scale + pad_y) / INPUT_SIZE,
                 (xmax * scale + pad_x) / INPUT_SIZE,
-            ])
-        # Select the largest-area box as the single training target.
-        # Many images contain several plates (distant cars / parked rows); this
-        # model is a single-object regressor, so always supervising it with the
-        # most prominent (closest) plate keeps the target consistent and avoids
-        # mushy, oversized predictions that try to straddle multiple plates.
-        if norm_boxes:
-            areas = [(xmax - xmin) * (ymax - ymin)
-                     for (xmin, ymin, xmax, ymax) in boxes]
-            box = norm_boxes[int(np.argmax(areas))]
-            # Inflate target by TARGET_BOX_MARGIN so the model learns a box that
-            # fully encloses the plate rather than its tight core.
-            ymn, xmn, ymx, xmx = box
-            mh = (ymx - ymn) * TARGET_BOX_MARGIN
-            mw = (xmx - xmn) * TARGET_BOX_MARGIN
-            box = [
-                max(ymn - mh, 0.0), max(xmn - mw, 0.0),
-                min(ymx + mh, 1.0), min(xmx + mw, 1.0),
             ]
-        else:
-            box = [0, 0, 0, 0]
+            norm_boxes.append(_inflate_box(b, TARGET_BOX_MARGIN))
+        boxes_arr = np.array(norm_boxes, dtype=np.float32).reshape(-1, 4)
 
         if stem in train_stems:
             train_imgs.append(img)
-            train_boxes.append(box)
+            train_boxes.append(boxes_arr)
         else:
             val_imgs.append(img)
-            val_boxes.append(box)
+            val_boxes.append(boxes_arr)
 
-    print(f"Train: {len(train_imgs)}, Val: {len(val_imgs)}")
-    return (
-        np.array(train_imgs), np.array(train_boxes, dtype=np.float32),
-        np.array(val_imgs), np.array(val_boxes, dtype=np.float32),
-    )
+    n_train_boxes = sum(len(b) for b in train_boxes)
+    n_val_boxes = sum(len(b) for b in val_boxes)
+    print(f"Train: {len(train_imgs)} imgs / {n_train_boxes} boxes, "
+          f"Val: {len(val_imgs)} imgs / {n_val_boxes} boxes")
+    return np.array(train_imgs), train_boxes, np.array(val_imgs), val_boxes
 
 
 # ---------------------------------------------------------------------------
-# 2. Data augmentation
+# 2. Data augmentation (multi-box)
 # ---------------------------------------------------------------------------
 
-def augment_single(img, box):
-    """Apply random augmentation to one image+box pair.
+def augment_single(img, boxes):
+    """Apply random augmentation to one image and its set of boxes.
 
-    img: float32 [-1, 1], box: [ymin, xmin, ymax, xmax] in [0, 1].
+    img: float32 [-1, 1] [H, W, 3];  boxes: [K, 4] [ymin, xmin, ymax, xmax] in [0, 1].
+    Returns (img, boxes) — boxes may be fewer if a crop removes some plates.
     """
-    ymin, xmin, ymax, xmax = box
+    boxes = boxes.copy()
 
-    # Horizontal flip (50% chance)
+    # Horizontal flip (50% chance) — mirror every box in x.
     if random.random() < 0.5:
         img = np.fliplr(img).copy()
-        xmin, xmax = 1.0 - xmax, 1.0 - xmin
+        if len(boxes):
+            xmin = boxes[:, 1].copy()
+            xmax = boxes[:, 3].copy()
+            boxes[:, 1] = 1.0 - xmax
+            boxes[:, 3] = 1.0 - xmin
 
-    # Brightness + contrast jitter (in [-1,1] space)
+    # Brightness + contrast jitter (boxes unaffected).
     if random.random() < 0.7:
         brightness = random.uniform(-0.3, 0.3)
         contrast = random.uniform(0.7, 1.3)
         img = np.clip(img * contrast + brightness, -1, 1).astype(np.float32)
 
-    # Color channel shift
+    # Color channel shift.
     if random.random() < 0.5:
         shifts = np.array([random.uniform(-0.2, 0.2) for _ in range(3)], dtype=np.float32)
         img = np.clip(img + shifts, -1, 1).astype(np.float32)
 
-    # Random zoom-in crop (30% chance): crop a region containing the box
-    if random.random() < 0.3:
-        # Choose crop boundaries that include the box with some margin
+    # Random crop, two mutually exclusive modes chosen by one roll:
+    #   • hard-NEGATIVE crop (15%): enlarge a plate-free sub-region → an image
+    #     with ZERO boxes, so the model learns that background (signs, text,
+    #     reflections, truck markings) scores 0.  This is the main defence
+    #     against confident false positives, which a score threshold cannot
+    #     remove because such FPs can outscore real plates.
+    #   • zoom-IN crop (30%): crop around a plate and enlarge it; boxes are
+    #     remapped to crop coords and dropped if cropped out (no phantom labels).
+    crop_roll = random.random()
+    if crop_roll < 0.15 and len(boxes):
+        h, w = img.shape[:2]
+        for _ in range(10):  # try a few windows; accept one that misses all plates
+            cw = random.uniform(0.25, 0.55)
+            ch = random.uniform(0.25, 0.55)
+            cx0 = random.uniform(0.0, 1.0 - cw)
+            cy0 = random.uniform(0.0, 1.0 - ch)
+            cx1f, cy1f = cx0 + cw, cy0 + ch
+            if all(cx1f <= b[1] or cx0 >= b[3] or cy1f <= b[0] or cy0 >= b[2]
+                   for b in boxes):
+                iy0, ix0 = int(cy0 * h), int(cx0 * w)
+                iy1, ix1 = int(cy1f * h), int(cx1f * w)
+                if iy1 - iy0 > 10 and ix1 - ix0 > 10:
+                    img = cv2.resize(img[iy0:iy1, ix0:ix1], (w, h))
+                    boxes = np.zeros((0, 4), dtype=np.float32)
+                break
+    elif crop_roll < 0.45 and len(boxes):
+        # Crop region must contain at least the union of all boxes' centres so
+        # we don't accidentally drop every plate; bias toward a random box.
+        ref = boxes[random.randrange(len(boxes))]
         margin = random.uniform(0.02, 0.15)
-        crop_ymin = max(0, ymin - random.uniform(margin, margin * 3))
-        crop_xmin = max(0, xmin - random.uniform(margin, margin * 3))
-        crop_ymax = min(1, ymax + random.uniform(margin, margin * 3))
-        crop_xmax = min(1, xmax + random.uniform(margin, margin * 3))
+        crop_ymin = max(0.0, ref[0] - random.uniform(margin, margin * 3))
+        crop_xmin = max(0.0, ref[1] - random.uniform(margin, margin * 3))
+        crop_ymax = min(1.0, ref[2] + random.uniform(margin, margin * 3))
+        crop_xmax = min(1.0, ref[3] + random.uniform(margin, margin * 3))
 
         h, w = img.shape[:2]
         cy1, cx1 = int(crop_ymin * h), int(crop_xmin * w)
         cy2, cx2 = int(crop_ymax * h), int(crop_xmax * w)
         if cy2 - cy1 > 10 and cx2 - cx1 > 10:
             img = cv2.resize(img[cy1:cy2, cx1:cx2], (w, h))
-            # Rescale box to crop coordinates
             ch = crop_ymax - crop_ymin
             cw = crop_xmax - crop_xmin
-            ymin = (ymin - crop_ymin) / ch
-            xmin = (xmin - crop_xmin) / cw
-            ymax = (ymax - crop_ymin) / ch
-            xmax = (xmax - crop_xmin) / cw
+            kept = []
+            for ymn, xmn, ymx, xmx in boxes:
+                # Intersection with crop region.
+                iy1, ix1 = max(ymn, crop_ymin), max(xmn, crop_xmin)
+                iy2, ix2 = min(ymx, crop_ymax), min(xmx, crop_xmax)
+                if iy2 <= iy1 or ix2 <= ix1:
+                    continue  # plate not in crop → not in image → drop label
+                nb = [
+                    (iy1 - crop_ymin) / ch, (ix1 - crop_xmin) / cw,
+                    (iy2 - crop_ymin) / ch, (ix2 - crop_xmin) / cw,
+                ]
+                kept.append(nb)
+            boxes = np.array(kept, dtype=np.float32).reshape(-1, 4)
 
-    # Gaussian noise (40% chance)
+    # Gaussian noise (40% chance).
     if random.random() < 0.4:
         noise = np.random.normal(0, 0.05, img.shape).astype(np.float32)
         img = np.clip(img + noise, -1, 1).astype(np.float32)
 
-    # Gaussian blur (30% chance) — simulates motion blur / out-of-focus plates
+    # Gaussian blur (30% chance) — motion blur / out-of-focus plates.
     if random.random() < 0.3:
         ksize = random.choice([3, 5])
         img_uint8 = np.clip((img + 1.0) * 127.5, 0, 255).astype(np.uint8)
         img_uint8 = cv2.GaussianBlur(img_uint8, (ksize, ksize), 0)
         img = img_uint8.astype(np.float32) / 127.5 - 1.0
 
-    # Random grayscale (20% chance) — improves robustness to color shifts
+    # Random grayscale (20% chance).
     if random.random() < 0.2:
         gray = np.mean(img, axis=-1, keepdims=True)
         img = np.repeat(gray, 3, axis=-1).astype(np.float32)
 
-    box_out = np.array([
-        np.clip(ymin, 0, 1), np.clip(xmin, 0, 1),
-        np.clip(ymax, 0, 1), np.clip(xmax, 0, 1),
-    ], dtype=np.float32)
-    return img, box_out
+    if len(boxes):
+        boxes = np.clip(boxes, 0.0, 1.0).astype(np.float32)
+    return img, boxes
 
 
-def augment_batch(images, boxes, multiplier=15):
+def augment_batch(images, boxes_list, multiplier=15):
     """Generate multiplier * len(images) augmented samples + originals."""
-    aug_images, aug_boxes = list(images), list(boxes)
+    aug_images = list(images)
+    aug_boxes = [b.copy() for b in boxes_list]
 
-    for img, box in zip(images, boxes):
+    for img, boxes in zip(images, boxes_list):
         for _ in range(multiplier):
-            a_img, a_box = augment_single(img.copy(), box.copy())
+            a_img, a_box = augment_single(img.copy(), boxes.copy())
             aug_images.append(a_img)
             aug_boxes.append(a_box)
 
-    return np.array(aug_images), np.array(aug_boxes)
+    return np.array(aug_images), aug_boxes
 
 
 # ---------------------------------------------------------------------------
-# 3. Build SSD-style detection model
+# 3. Dense (FCOS-style) targets
 # ---------------------------------------------------------------------------
+
+def build_targets(boxes_list, grid=GRID):
+    """Build dense per-cell targets from per-image box lists.
+
+    A cell is a positive (regressing the GT box) when its centre is both inside
+    the box *and* within CENTER_SAMPLING_RADIUS cells of the box centre — FCOS
+    centre sampling.  A plate still yields several positive cells (a strong,
+    stable signal, not one fragile peak), but only well-centred ones, so edge
+    cells don't emit mislocated/duplicate boxes.  In overlap regions the
+    *smaller* box wins (assigned last), so small plates aren't swallowed by
+    large ones.
+
+    Returns:
+        score_t — [N, grid, grid, 1] objectness (1.0 at positive cells, else 0)
+        box_t   — [N, grid, grid, 4] GT box at each positive cell
+                  (0 elsewhere; positive cells = box area > 0)
+    """
+    n = len(boxes_list)
+    score_t = np.zeros((n, grid, grid, 1), dtype=np.float32)
+    box_t = np.zeros((n, grid, grid, 4), dtype=np.float32)
+    centres = (np.arange(grid, dtype=np.float32) + 0.5) / grid
+    radius = CENTER_SAMPLING_RADIUS / grid  # centre-sampling radius in [0, 1] coords
+
+    for k, boxes in enumerate(boxes_list):
+        if len(boxes) == 0:
+            continue
+        # Assign largest boxes first so smaller boxes overwrite shared cells.
+        areas = [(ymax - ymin) * (xmax - xmin) for ymin, xmin, ymax, xmax in boxes]
+        for idx in np.argsort(areas)[::-1]:
+            ymin, xmin, ymax, xmax = boxes[idx]
+            # Centre-sampled band: inside the box, clamped to ±radius of centre.
+            cy = (ymin + ymax) / 2
+            cx = (xmin + xmax) / 2
+            my = (centres >= max(ymin, cy - radius)) & (centres <= min(ymax, cy + radius))
+            mx = (centres >= max(xmin, cx - radius)) & (centres <= min(xmax, cx + radius))
+            mask = np.outer(my, mx)
+            if not mask.any():
+                # Box smaller than one cell — mark its centre cell.
+                ci = int(np.clip((ymin + ymax) / 2 * grid, 0, grid - 1))
+                cj = int(np.clip((xmin + xmax) / 2 * grid, 0, grid - 1))
+                mask[ci, cj] = True
+            score_t[k, :, :, 0][mask] = 1.0
+            box_t[k][mask] = [ymin, xmin, ymax, xmax]
+
+    return score_t, box_t
+
+
+# ---------------------------------------------------------------------------
+# 4. Build the per-cell detection model
+# ---------------------------------------------------------------------------
+
+def _decode_boxes(geo):
+    """Decode raw per-cell geometry → [B, G, G, 4] boxes [ymin, xmin, ymax, xmax].
+
+    geo channels: [off_y, off_x, h_raw, w_raw].
+      centre = cell_centre + tanh(off) * OFFSET_CELLS cells
+               (range matches centre sampling so any positive cell can reach
+                the true plate centre — all positives predict the same box)
+      size   = sigmoid(h_raw|w_raw)            (normalised box height/width)
+    """
+    import tensorflow as tf
+    off_y = tf.tanh(geo[..., 0:1]) * OFFSET_CELLS
+    off_x = tf.tanh(geo[..., 1:2]) * OFFSET_CELLS
+    h = tf.sigmoid(geo[..., 2:3])
+    w = tf.sigmoid(geo[..., 3:4])
+
+    gr = tf.range(GRID, dtype=tf.float32)
+    cy_cell = (gr[:, tf.newaxis] + 0.5)        # [G, 1]
+    cx_cell = (gr[tf.newaxis, :] + 0.5)        # [1, G]
+    cy = (cy_cell[tf.newaxis, :, :, tf.newaxis] + off_y) / GRID
+    cx = (cx_cell[tf.newaxis, :, :, tf.newaxis] + off_x) / GRID
+
+    ymin = tf.clip_by_value(cy - h / 2, 0, 1)
+    xmin = tf.clip_by_value(cx - w / 2, 0, 1)
+    ymax = tf.clip_by_value(cy + h / 2, 0, 1)
+    xmax = tf.clip_by_value(cx + w / 2, 0, 1)
+    return tf.concat([ymin, xmin, ymax, xmax], axis=-1)
+
 
 def build_model():
-    """MobileNetV2 backbone + regression head for single-class detection.
+    """MobileNetV2 backbone + 32x32 per-cell detection head.
 
-    Outputs 4 tensors matching MediaPipe ObjectDetector expectations:
-      - boxes: [1, N, 4] in [ymin, xmin, ymax, xmax] format
-      - classes: [1, N]  (class indices)
-      - scores: [1, N]   (confidence scores)
-      - count:  [1]      (number of detections)
-
-    For training we use a simpler architecture that outputs [batch, 4] boxes
-    and [batch, 1] score, then reshape for TFLite export.
+    Outputs (named, for the loss dict):
+      score — [B, G, G, 1] sigmoid objectness heatmap
+      boxes — [B, G, G, 4] decoded boxes [ymin, xmin, ymax, xmax] in [0, 1]
     """
     import tensorflow as tf
 
@@ -279,336 +418,134 @@ def build_model():
         include_top=False,
         weights="imagenet",
     )
-    # Freeze only the first ~100 layers (early feature extractors),
-    # fine-tune the rest for better adaptation to our domain.
     for layer in backbone.layers[:100]:
         layer.trainable = False
 
-    x = backbone.output  # [batch, 8, 8, 1280] for 256x256 input
-    # Conv layers to learn spatial detection features before pooling
+    x = backbone.output  # [B, 8, 8, 1280]
     x = tf.keras.layers.Conv2D(256, 3, padding="same", activation="relu")(x)
     x = tf.keras.layers.BatchNormalization()(x)
     x = tf.keras.layers.Conv2D(128, 3, padding="same", activation="relu")(x)
-    x = tf.keras.layers.BatchNormalization()(x)
-    x = tf.keras.layers.GlobalAveragePooling2D()(x)
-    x = tf.keras.layers.Dense(256, activation="relu")(x)
-    x = tf.keras.layers.Dropout(0.3)(x)
-    x = tf.keras.layers.Dense(128, activation="relu")(x)
-    x = tf.keras.layers.Dropout(0.2)(x)
+    feat = tf.keras.layers.BatchNormalization()(x)  # [B, 8, 8, 128]
 
-    # Predict [cy, cx, h, w].  Centre (cy, cx) and size (h, w) both use sigmoid
-    # → [0, 1].  Plates occupy at most ~15% of the frame, so a [0, 1] size range
-    # is ample; an inflated range only biases the head toward large boxes.
-    cxcy = tf.keras.layers.Dense(2, activation="sigmoid")(x)
-    hw = tf.keras.layers.Dense(2, activation="sigmoid")(x)
-    raw_output = tf.keras.layers.Concatenate(name="boxes_raw")([cxcy, hw])
+    # Mini-FPN: fuse deep semantics (×4 upsample) with a stride-8 skip so the
+    # 32x32 map carries real high-resolution detail (8 px/cell) — essential for
+    # localising small/distant plates that span only a couple of cells.
+    skip = backbone.get_layer("block_6_expand_relu").output  # [B, 32, 32, 192]
+    deep_up = tf.keras.layers.UpSampling2D(size=4, interpolation="bilinear")(feat)
+    skip_red = tf.keras.layers.Conv2D(64, 1, activation="relu")(skip)
+    fused = tf.keras.layers.Concatenate()([deep_up, skip_red])
+    fused = tf.keras.layers.Conv2D(128, 3, padding="same", activation="relu")(fused)
+    fused = tf.keras.layers.BatchNormalization()(fused)
+    fused = tf.keras.layers.Conv2D(128, 3, padding="same", activation="relu")(fused)
+    fused = tf.keras.layers.BatchNormalization()(fused)  # [B, 32, 32, 128]
 
-    # Convert [cy, cx, h, w] → [ymin, xmin, ymax, xmax]
-    def cxywh_to_yxyx(cxywh):
-        cy, cx, h, w = cxywh[:, 0], cxywh[:, 1], cxywh[:, 2], cxywh[:, 3]
-        ymin = tf.clip_by_value(cy - h / 2, 0, 1)
-        xmin = tf.clip_by_value(cx - w / 2, 0, 1)
-        ymax = tf.clip_by_value(cy + h / 2, 0, 1)
-        xmax = tf.clip_by_value(cx + w / 2, 0, 1)
-        return tf.stack([ymin, xmin, ymax, xmax], axis=-1)
+    # Objectness heatmap. Bias init negative so early training starts with low
+    # scores (most cells are background) — stabilises the focal loss.
+    score = tf.keras.layers.Conv2D(
+        1, 1, activation="sigmoid", name="score_map",
+        bias_initializer=tf.keras.initializers.Constant(-4.6),  # sigmoid(-4.6)≈0.01
+    )(fused)
 
-    box_output = tf.keras.layers.Lambda(cxywh_to_yxyx, name="boxes")(raw_output)
+    # Per-cell box geometry → decoded boxes.
+    geo = tf.keras.layers.Conv2D(4, 1, name="geo")(fused)
+    boxes = tf.keras.layers.Lambda(_decode_boxes, name="boxes_map")(geo)
 
-    # Confidence score head: sigmoid output in [0, 1]
-    # stop_gradient prevents score BCE loss from influencing the shared
-    # backbone/dense layers — only the box loss drives those weights.
-    score_output = tf.keras.layers.Dense(1, activation="sigmoid", name="score")(
-        tf.keras.layers.Lambda(tf.stop_gradient)(x)
-    )
-
-    model = tf.keras.Model(inputs=backbone.input, outputs=[box_output, score_output])
-    return model
+    # Single fused output [B, G, G, 5] = [score, ymin, xmin, ymax, xmax].
+    # Using ONE output (rather than two named outputs) sidesteps a Keras 3 quirk
+    # where multi-output dict/list losses & metrics get mapped to the wrong
+    # tensor (named outputs are reordered alphabetically internally), which
+    # silently trains the wrong head.  det_loss/masked_iou slice the channels.
+    det = tf.keras.layers.Concatenate(axis=-1, name="det")([score, boxes])
+    return tf.keras.Model(inputs=backbone.input, outputs=det)
 
 
-def giou_loss(y_true, y_pred):
-    """Generalized IoU loss for box regression.
+# ---------------------------------------------------------------------------
+# Losses & metrics
+# ---------------------------------------------------------------------------
 
-    Boxes: [ymin, xmin, ymax, xmax] with ymin < ymax, xmin < xmax guaranteed
-    by the cxywh parameterization.
+def focal_loss(y_true, y_pred):
+    """Focal loss on the objectness map (dense 0/1 targets).
+
+    With hard targets the (1 - y_true)^4 term is 1 for negatives, so this
+    reduces to gamma=2 focal loss: easy negatives are down-weighted by p^2,
+    which handles the large negative/positive cell imbalance.  Normalised by
+    the number of positive cells.
     """
     import tensorflow as tf
-    pred_ymin, pred_xmin = y_pred[:, 0], y_pred[:, 1]
-    pred_ymax, pred_xmax = y_pred[:, 2], y_pred[:, 3]
-    true_ymin, true_xmin = y_true[:, 0], y_true[:, 1]
-    true_ymax, true_xmax = y_true[:, 2], y_true[:, 3]
+    y_pred = tf.clip_by_value(y_pred, 1e-4, 1.0 - 1e-4)
+    pos_inds = tf.cast(tf.equal(y_true, 1.0), tf.float32)
+    neg_inds = 1.0 - pos_inds
+    neg_weights = tf.pow(1.0 - y_true, 4.0)
 
-    inter_ymin = tf.maximum(pred_ymin, true_ymin)
-    inter_xmin = tf.maximum(pred_xmin, true_xmin)
-    inter_ymax = tf.minimum(pred_ymax, true_ymax)
-    inter_xmax = tf.minimum(pred_xmax, true_xmax)
-    inter_area = tf.maximum(inter_ymax - inter_ymin, 0) * tf.maximum(inter_xmax - inter_xmin, 0)
+    pos_loss = tf.math.log(y_pred) * tf.pow(1.0 - y_pred, 2.0) * pos_inds
+    neg_loss = tf.math.log(1.0 - y_pred) * tf.pow(y_pred, 2.0) * neg_weights * neg_inds
 
-    pred_area = tf.maximum(pred_ymax - pred_ymin, 0) * tf.maximum(pred_xmax - pred_xmin, 0)
-    true_area = (true_ymax - true_ymin) * (true_xmax - true_xmin)
-    union_area = pred_area + true_area - inter_area
-
-    iou = inter_area / (union_area + 1e-7)
-
-    enc_ymin = tf.minimum(pred_ymin, true_ymin)
-    enc_xmin = tf.minimum(pred_xmin, true_xmin)
-    enc_ymax = tf.maximum(pred_ymax, true_ymax)
-    enc_xmax = tf.maximum(pred_xmax, true_xmax)
-    enc_area = (enc_ymax - enc_ymin) * (enc_xmax - enc_xmin)
-
-    giou = iou - (enc_area - union_area) / (enc_area + 1e-7)
-    return tf.reduce_mean(1.0 - giou)
+    num_pos = tf.reduce_sum(pos_inds)
+    loss = -(tf.reduce_sum(pos_loss) + tf.reduce_sum(neg_loss))
+    return loss / tf.maximum(num_pos, 1.0)
 
 
-def iou_metric(y_true, y_pred):
-    """Compute mean IoU between predicted and ground truth boxes."""
+def _giou(y_true, y_pred):
+    """Per-cell GIoU on [..., 4] boxes [ymin, xmin, ymax, xmax] → [...]."""
     import tensorflow as tf
-    # Boxes are [ymin, xmin, ymax, xmax]
-    inter_ymin = tf.maximum(y_true[:, 0], y_pred[:, 0])
-    inter_xmin = tf.maximum(y_true[:, 1], y_pred[:, 1])
-    inter_ymax = tf.minimum(y_true[:, 2], y_pred[:, 2])
-    inter_xmax = tf.minimum(y_true[:, 3], y_pred[:, 3])
+    ty1, tx1, ty2, tx2 = y_true[..., 0], y_true[..., 1], y_true[..., 2], y_true[..., 3]
+    py1, px1, py2, px2 = y_pred[..., 0], y_pred[..., 1], y_pred[..., 2], y_pred[..., 3]
 
-    inter_area = tf.maximum(inter_ymax - inter_ymin, 0) * tf.maximum(inter_xmax - inter_xmin, 0)
-    area_true = (y_true[:, 2] - y_true[:, 0]) * (y_true[:, 3] - y_true[:, 1])
-    area_pred = (y_pred[:, 2] - y_pred[:, 0]) * (y_pred[:, 3] - y_pred[:, 1])
-    union = area_true + area_pred - inter_area
-    return tf.reduce_mean(inter_area / (union + 1e-7))
+    inter = (tf.maximum(tf.minimum(ty2, py2) - tf.maximum(ty1, py1), 0)
+             * tf.maximum(tf.minimum(tx2, px2) - tf.maximum(tx1, px1), 0))
+    area_t = tf.maximum(ty2 - ty1, 0) * tf.maximum(tx2 - tx1, 0)
+    area_p = tf.maximum(py2 - py1, 0) * tf.maximum(px2 - px1, 0)
+    union = area_t + area_p - inter
+    iou = inter / (union + 1e-7)
+
+    enc = ((tf.maximum(ty2, py2) - tf.minimum(ty1, py1))
+           * (tf.maximum(tx2, px2) - tf.minimum(tx1, px1)))
+    return iou - (enc - union) / (enc + 1e-7)
 
 
-def combined_loss(y_true, y_pred):
-    """GIoU loss + Smooth L1 (Huber) for more stable box regression.
-
-    GIoU handles overlap, Smooth L1 penalises centre/size drift even
-    when boxes don't overlap at all — helps early in training.
-    """
+def box_loss(y_true, y_pred):
+    """Masked GIoU + Smooth-L1 box loss, active only at object centre cells."""
     import tensorflow as tf
-    g = giou_loss(y_true, y_pred)
+    area_t = (y_true[..., 2] - y_true[..., 0]) * (y_true[..., 3] - y_true[..., 1])
+    mask = tf.cast(area_t > 1e-6, tf.float32)            # [B, G, G]
+    num = tf.maximum(tf.reduce_sum(mask), 1.0)
+
+    giou = _giou(y_true, y_pred)                         # [B, G, G]
     diff = tf.abs(y_true - y_pred)
-    smooth_l1 = tf.where(diff < 1.0, 0.5 * tf.square(diff), diff - 0.5)
-    return g + 0.5 * tf.reduce_mean(smooth_l1)
+    smooth_l1 = tf.reduce_sum(
+        tf.where(diff < 1.0, 0.5 * tf.square(diff), diff - 0.5), axis=-1)
+    per_cell = (1.0 - giou) + 0.5 * smooth_l1
+    return tf.reduce_sum(per_cell * mask) / num
 
 
-# ---------------------------------------------------------------------------
-# 3.5  PyTorch model, losses, and head-weight transfer to Keras
-# ---------------------------------------------------------------------------
+def det_loss(y_true, y_pred):
+    """Combined loss on the fused [B, G, G, 5] output.
 
-def build_torch_model():
-    """MobileNetV2 backbone + detection head in PyTorch.
-
-    Architecture mirrors build_model() so trained head weights can be
-    transferred to the Keras model for TFLite export.
-    Input: (B, C, H, W) float32 in [-1, 1].
+    Channel 0 = objectness (focal loss), channels 1:5 = box (GIoU + Smooth-L1).
     """
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-    from torchvision.models import mobilenet_v2, MobileNet_V2_Weights
-
-    class _Detector(nn.Module):
-        def __init__(self):
-            super().__init__()
-            mv2 = mobilenet_v2(weights=MobileNet_V2_Weights.IMAGENET1K_V1)
-            self.backbone = mv2.features  # → [B, 1280, 8, 8] for 256×256 input
-
-            # Freeze entire backbone — weights stay as ImageNet pretrained.
-            # Fine-tuned backbone layers are NOT transferred to Keras, so
-            # training them in PyTorch would create a mismatch.
-            for sub in self.backbone:
-                for p in sub.parameters():
-                    p.requires_grad = False
-
-            self.head = nn.Sequential(
-                nn.Conv2d(1280, 256, 3, padding=1),  # [0]
-                nn.BatchNorm2d(256),                  # [1]
-                nn.ReLU(inplace=True),                # [2]
-                nn.Conv2d(256, 128, 3, padding=1),    # [3]
-                nn.BatchNorm2d(128),                  # [4]
-                nn.ReLU(inplace=True),                # [5]
-            )
-            self.pool       = nn.AdaptiveAvgPool2d(1)
-            self.fc1        = nn.Linear(128, 256)
-            self.drop1      = nn.Dropout(0.3)
-            self.fc2        = nn.Linear(256, 128)
-            self.drop2      = nn.Dropout(0.2)
-            self.boxes_raw  = nn.Linear(128, 4)
-            self.score_head = nn.Linear(128, 1)
-
-        def forward(self, x):
-            x = self.backbone(x)
-            x = self.head(x)
-            x = self.pool(x).flatten(1)
-            x = F.relu(self.fc1(x))
-            x = self.drop1(x)
-            x = F.relu(self.fc2(x))
-            x = self.drop2(x)
-
-            raw = torch.sigmoid(self.boxes_raw(x))
-            cy, cx, h, wb = raw[:, 0], raw[:, 1], raw[:, 2], raw[:, 3]
-            boxes = torch.stack([
-                (cy - h  / 2).clamp(0, 1),  # ymin
-                (cx - wb / 2).clamp(0, 1),  # xmin
-                (cy + h  / 2).clamp(0, 1),  # ymax
-                (cx + wb / 2).clamp(0, 1),  # xmax
-            ], dim=-1)
-
-            score = self.score_head(x.detach())  # raw logits — BCEWithLogitsLoss applies sigmoid
-            return boxes, score
-
-    return _Detector()
+    s_true, b_true = y_true[..., 0:1], y_true[..., 1:5]
+    s_pred, b_pred = y_pred[..., 0:1], y_pred[..., 1:5]
+    return focal_loss(s_true, s_pred) + 2.0 * box_loss(b_true, b_pred)
 
 
-def _giou_loss_torch(y_true, y_pred):
-    import torch
-    py, px, py2, px2 = y_pred[:, 0], y_pred[:, 1], y_pred[:, 2], y_pred[:, 3]
-    ty, tx, ty2, tx2 = y_true[:, 0], y_true[:, 1], y_true[:, 2], y_true[:, 3]
-    inter_h = torch.clamp(torch.minimum(py2, ty2) - torch.maximum(py,  ty),  min=0)
-    inter_w = torch.clamp(torch.minimum(px2, tx2) - torch.maximum(px,  tx),  min=0)
-    inter   = inter_h * inter_w
-    area_p  = torch.clamp(py2 - py, min=0) * torch.clamp(px2 - px, min=0)
-    area_t  = (ty2 - ty) * (tx2 - tx)
-    union   = area_p + area_t - inter
-    iou     = inter / (union + 1e-7)
-    enc_h   = torch.maximum(py2, ty2) - torch.minimum(py, ty)
-    enc_w   = torch.maximum(px2, tx2) - torch.minimum(px, tx)
-    enc     = enc_h * enc_w
-    giou    = iou - (enc - union) / (enc + 1e-7)
-    return torch.mean(1.0 - giou)
+def masked_iou(y_true, y_pred):
+    """Mean IoU at object centre cells — localisation quality metric.
 
-
-def _combined_loss_torch(y_true, y_pred):
-    import torch
-    diff      = torch.abs(y_true - y_pred)
-    smooth_l1 = torch.where(diff < 1.0, 0.5 * diff ** 2, diff - 0.5)
-    return _giou_loss_torch(y_true, y_pred) + 0.5 * torch.mean(smooth_l1)
-
-
-def _iou_metric_torch(y_true, y_pred):
-    import torch
-    iy    = torch.clamp(torch.minimum(y_true[:, 2], y_pred[:, 2])
-                        - torch.maximum(y_true[:, 0], y_pred[:, 0]), min=0)
-    ix    = torch.clamp(torch.minimum(y_true[:, 3], y_pred[:, 3])
-                        - torch.maximum(y_true[:, 1], y_pred[:, 1]), min=0)
-    inter = iy * ix
-    area_t = (y_true[:, 2] - y_true[:, 0]) * (y_true[:, 3] - y_true[:, 1])
-    area_p = (y_pred[:, 2] - y_pred[:, 0]) * (y_pred[:, 3] - y_pred[:, 1])
-    return torch.mean(inter / (area_t + area_p - inter + 1e-7))
-
-
-def _transfer_head_weights_to_keras(torch_model, keras_model):
-    """Copy trained head weights: PyTorch → Keras (backbone keeps ImageNet weights).
-
-    Shape conventions:
-      Conv2D  — PyTorch (out, in, H, W)  →  Keras (H, W, in, out)  : transpose(2,3,1,0)
-      Linear  — PyTorch (out, in)        →  Keras (in, out)         : .T
-      BatchNorm — same semantics, different attribute names
+    Operates on the box channels (1:5) of the fused output.
     """
     import tensorflow as tf
-
-    def w(p):
-        return p.detach().cpu().numpy()
-
-    head = torch_model.head
-
-    # Conv2D — MobileNetV2 never uses 256 or 128 filters, so these are unambiguous
-    conv_256 = next(l for l in keras_model.layers
-                    if isinstance(l, tf.keras.layers.Conv2D) and l.filters == 256)
-    conv_128 = next(l for l in keras_model.layers
-                    if isinstance(l, tf.keras.layers.Conv2D) and l.filters == 128)
-    conv_256.set_weights([w(head[0].weight).transpose(2, 3, 1, 0), w(head[0].bias)])
-    conv_128.set_weights([w(head[3].weight).transpose(2, 3, 1, 0), w(head[3].bias)])
-
-    # BatchNorm — identified by gamma shape (256 / 128)
-    bn_256 = next(l for l in keras_model.layers
-                  if isinstance(l, tf.keras.layers.BatchNormalization)
-                  and l.gamma is not None and l.gamma.shape[0] == 256)
-    bn_128 = next(l for l in keras_model.layers
-                  if isinstance(l, tf.keras.layers.BatchNormalization)
-                  and l.gamma is not None and l.gamma.shape[0] == 128)
-    for pt_bn, k_bn in [(head[1], bn_256), (head[4], bn_128)]:
-        k_bn.set_weights([w(pt_bn.weight), w(pt_bn.bias),
-                          w(pt_bn.running_mean), w(pt_bn.running_var)])
-
-    # Dense — identified by units count; named layers use get_layer
-    dense_256 = next(l for l in keras_model.layers
-                     if isinstance(l, tf.keras.layers.Dense) and l.units == 256)
-    dense_128 = next(l for l in keras_model.layers
-                     if isinstance(l, tf.keras.layers.Dense) and l.units == 128)
-    dense_256.set_weights([w(torch_model.fc1.weight).T,       w(torch_model.fc1.bias)])
-    dense_128.set_weights([w(torch_model.fc2.weight).T,       w(torch_model.fc2.bias)])
-    keras_model.get_layer('boxes_raw').set_weights(
-        [w(torch_model.boxes_raw.weight).T,  w(torch_model.boxes_raw.bias)])
-    keras_model.get_layer('score').set_weights(
-        [w(torch_model.score_head.weight).T, w(torch_model.score_head.bias)])
-
-    print("Head weights transferred: Conv×2  BN×2  Dense×4")
-
-
-def _init_torch_backbone_from_keras(torch_model):
-    """Load Keras MobileNetV2 ImageNet weights into the PyTorch backbone.
-
-    Keras MobileNetV2 expects [-1, 1] inputs — same as our pipeline.
-    After this call both backbones produce identical features for the same input,
-    so the trained PyTorch head works correctly with the Keras model at export.
-
-    Weight shape mapping:
-      Conv2D regular   — Keras (H, W, in, out) → PyTorch (out, in, H, W)
-      DepthwiseConv2D  — Keras (H, W, in, 1)   → PyTorch (in, 1, H, W)
-      BatchNormalization — same values, different attribute names
-    """
-    import tensorflow as tf
-    import torch
-    import numpy as np
-
-    kb = tf.keras.applications.MobileNetV2(
-        input_shape=(INPUT_SIZE, INPUT_SIZE, 3),
-        include_top=False,
-        weights="imagenet",
-    )
-
-    keras_layers = [
-        l for l in kb.layers
-        if isinstance(l, (tf.keras.layers.Conv2D,
-                          tf.keras.layers.DepthwiseConv2D,
-                          tf.keras.layers.BatchNormalization))
-        and l.get_weights()
-    ]
-
-    torch_layers = []
-    def _collect(mod):
-        for child in mod.children():
-            if isinstance(child, (torch.nn.Conv2d, torch.nn.BatchNorm2d)):
-                torch_layers.append(child)
-            else:
-                _collect(child)
-    _collect(torch_model.backbone)
-
-    if len(keras_layers) != len(torch_layers):
-        print(f"  [init] layer count mismatch — Keras {len(keras_layers)}, "
-              f"PyTorch {len(torch_layers)}. Transferring minimum.")
-
-    for k_l, t_l in zip(keras_layers, torch_layers):
-        kw = k_l.get_weights()
-        with torch.no_grad():
-            if isinstance(k_l, tf.keras.layers.DepthwiseConv2D):
-                t_l.weight.copy_(torch.from_numpy(np.transpose(kw[0], (2, 3, 0, 1))))
-            elif isinstance(k_l, tf.keras.layers.Conv2D):
-                t_l.weight.copy_(torch.from_numpy(np.transpose(kw[0], (3, 2, 0, 1))))
-                if len(kw) > 1 and t_l.bias is not None:
-                    t_l.bias.copy_(torch.from_numpy(kw[1]))
-            else:  # BatchNormalization
-                gamma, beta, mean, var = kw
-                t_l.weight.copy_(torch.from_numpy(gamma))
-                t_l.bias.copy_(torch.from_numpy(beta))
-                t_l.running_mean.copy_(torch.from_numpy(mean))
-                t_l.running_var.copy_(torch.from_numpy(var))
-
-    del kb
-    n = min(len(keras_layers), len(torch_layers))
-    print(f"  PyTorch backbone initialized from Keras ImageNet weights ({n} layers)")
+    yt, yp = y_true[..., 1:5], y_pred[..., 1:5]
+    area_t = (yt[..., 2] - yt[..., 0]) * (yt[..., 3] - yt[..., 1])
+    mask = tf.cast(area_t > 1e-6, tf.float32)
+    inter = (tf.maximum(tf.minimum(yt[..., 2], yp[..., 2]) - tf.maximum(yt[..., 0], yp[..., 0]), 0)
+             * tf.maximum(tf.minimum(yt[..., 3], yp[..., 3]) - tf.maximum(yt[..., 1], yp[..., 1]), 0))
+    area_p = (yp[..., 2] - yp[..., 0]) * (yp[..., 3] - yp[..., 1])
+    iou = inter / (area_t + area_p - inter + 1e-7)
+    return tf.reduce_sum(iou * mask) / tf.maximum(tf.reduce_sum(mask), 1.0)
 
 
 # ---------------------------------------------------------------------------
-# 4. Train  (PyTorch — GPU / Blackwell compatible)
+# Train
 # ---------------------------------------------------------------------------
 
 def train():
@@ -621,124 +558,111 @@ def train():
     train_imgs_aug, train_boxes_aug = augment_batch(train_imgs, train_boxes)
     print(f"After augmentation: {len(train_imgs_aug)} training samples")
 
+    print("\n=== Building targets ===")
+    train_score_t, train_box_t = build_targets(train_boxes_aug)
+    train_det_t = np.concatenate([train_score_t, train_box_t], axis=-1)  # [N,G,G,5]
+
     print("\n=== Building model ===")
     model = build_model()
     model.compile(
         optimizer=tf.keras.optimizers.Adam(learning_rate=LEARNING_RATE),
-        loss={"boxes": combined_loss, "score": "binary_crossentropy"},
-        loss_weights={"boxes": 1.0, "score": 0.1},
-        metrics={"boxes": iou_metric},
+        loss=det_loss,
+        metrics=[masked_iou],
     )
 
-    train_scores_aug = np.ones((len(train_boxes_aug), 1), dtype=np.float32)
     has_val = len(val_imgs) > 0
-
     print("\n=== Training ===")
     if has_val:
-        val_scores = np.ones((len(val_boxes), 1), dtype=np.float32)
+        val_score_t, val_box_t = build_targets(val_boxes)
+        val_det_t = np.concatenate([val_score_t, val_box_t], axis=-1)
         callbacks = [
             tf.keras.callbacks.ReduceLROnPlateau(
-                monitor="val_boxes_iou_metric", mode="max",
+                monitor="val_masked_iou", mode="max",
                 patience=20, factor=0.5, min_lr=1e-6,
             ),
             tf.keras.callbacks.EarlyStopping(
-                monitor="val_boxes_iou_metric", mode="max",
+                monitor="val_masked_iou", mode="max",
                 patience=60, restore_best_weights=True,
             ),
         ]
         model.fit(
-            train_imgs_aug,
-            {"boxes": train_boxes_aug, "score": train_scores_aug},
-            validation_data=(val_imgs, {"boxes": val_boxes, "score": val_scores}),
-            epochs=EPOCHS,
-            batch_size=BATCH_SIZE,
-            callbacks=callbacks,
+            train_imgs_aug, train_det_t,
+            validation_data=(val_imgs, val_det_t),
+            epochs=EPOCHS, batch_size=BATCH_SIZE, callbacks=callbacks,
         )
-        results = model.evaluate(val_imgs, {"boxes": val_boxes, "score": val_scores})
+        results = model.evaluate(val_imgs, val_det_t)
         print(f"Val results: {dict(zip(model.metrics_names, results))}")
     else:
         callbacks = [
             tf.keras.callbacks.ReduceLROnPlateau(
-                monitor="boxes_iou_metric", mode="max",
+                monitor="masked_iou", mode="max",
                 patience=25, factor=0.5, min_lr=1e-6,
             ),
         ]
         model.fit(
-            train_imgs_aug,
-            {"boxes": train_boxes_aug, "score": train_scores_aug},
-            epochs=EPOCHS,
-            batch_size=BATCH_SIZE,
-            callbacks=callbacks,
+            train_imgs_aug, train_det_t,
+            epochs=EPOCHS, batch_size=BATCH_SIZE, callbacks=callbacks,
         )
-        train_scores = np.ones((len(train_boxes), 1), dtype=np.float32)
-        results = model.evaluate(train_imgs, {"boxes": train_boxes, "score": train_scores})
-        print(f"Train results: {dict(zip(model.metrics_names, results))}")
 
     return model
 
 
 # ---------------------------------------------------------------------------
-# 5. Convert to TFLite with SSD output format
+# 5. Convert to TFLite with SSD output format (builtin-op peak-NMS)
 # ---------------------------------------------------------------------------
 
 def _build_keras_wrapper(trained_model):
-    """Wrap box regression model in a Keras model with 4 SSD-style outputs.
+    """Wrap the per-cell model in a 4-output SSD-style decoder.
 
-    Each output uses a distinct computation path so TFLite won't deduplicate.
+    Decoding uses only TFLite builtin ops:
+      non_max_suppression_padded  → merges the many overlapping per-cell boxes
+                                     of each plate into one (lowers to builtin
+                                     NMS, no Flex), padded to MAX_DETECTIONS
+      gather                      → their boxes/scores
+    so the exported model needs no Flex / SELECT_TF_OPS to run in MediaPipe.
     """
     import tensorflow as tf
 
-    input_tensor = tf.keras.Input(
-        shape=(INPUT_SIZE, INPUT_SIZE, 3), batch_size=1, name="image",
-    )
-    box_pred, score_pred = trained_model(input_tensor)  # [1, 4], [1, 1]
+    inp = tf.keras.Input(shape=(INPUT_SIZE, INPUT_SIZE, 3), batch_size=1, name="image")
+    det = trained_model(inp)  # [1, G, G, 5] = [score, ymin, xmin, ymax, xmax]
 
-    # Output 0: detection_boxes [1, 1, 4]
-    boxes = tf.keras.layers.Reshape((1, 4), name="detection_boxes")(box_pred)
+    def postprocess(det):
+        scores = tf.reshape(det[..., 0], [GRID * GRID])       # [G*G]
+        flat_boxes = tf.reshape(det[..., 1:5], [GRID * GRID, 4])
 
-    # Output 1: detection_classes [1, 1] — always 0 (single class)
-    classes = tf.keras.layers.Lambda(
-        lambda bp: bp[:, :1] * 0.0,
-        name="detection_classes",
-    )(box_pred)
+        sel, num_valid = tf.image.non_max_suppression_padded(
+            flat_boxes, scores, max_output_size=MAX_DETECTIONS,
+            iou_threshold=NMS_IOU_THRESH, score_threshold=EXPORT_SCORE_THRESH,
+            pad_to_max_output_size=True)
+        gathered_boxes = tf.gather(flat_boxes, sel)           # [MAX_DET, 4]
+        gathered_scores = tf.gather(scores, sel)              # [MAX_DET]
+        # Zero out the padded slots (indices past num_valid gather box 0).
+        valid = tf.cast(tf.range(MAX_DETECTIONS) < num_valid, tf.float32)
+        gathered_scores = gathered_scores * valid
 
-    # Output 2: detection_scores [1, 1] — real confidence from trained score head
-    scores = tf.keras.layers.Lambda(
-        lambda sp: sp,
-        name="detection_scores",
-    )(score_pred)
+        det_boxes = tf.reshape(gathered_boxes, [1, MAX_DETECTIONS, 4])
+        det_scores = tf.reshape(gathered_scores, [1, MAX_DETECTIONS])
+        det_classes = tf.zeros([1, MAX_DETECTIONS], dtype=tf.float32)
+        num_det = tf.reshape(tf.cast(num_valid, tf.float32), [1])
+        return [det_boxes, det_classes, det_scores, num_det]
 
-    # Output 3: num_detections [1] (must be 1D for MediaPipe)
-    num_det = tf.keras.layers.Lambda(
-        lambda bp: tf.squeeze(
-            tf.cast(
-                tf.greater(tf.reduce_max(bp, axis=-1, keepdims=True), -1.0),
-                tf.float32,
-            ),
-            axis=-1,
-        ),
-        name="num_detections",
-    )(box_pred)
+    outs = tf.keras.layers.Lambda(postprocess)(det)
+    det_boxes = tf.keras.layers.Lambda(lambda t: t, name="detection_boxes")(outs[0])
+    det_classes = tf.keras.layers.Lambda(lambda t: t, name="detection_classes")(outs[1])
+    det_scores = tf.keras.layers.Lambda(lambda t: t, name="detection_scores")(outs[2])
+    num_det = tf.keras.layers.Lambda(lambda t: t, name="num_detections")(outs[3])
 
-    return tf.keras.Model(
-        inputs=input_tensor,
-        outputs=[boxes, classes, scores, num_det],
-    )
+    return tf.keras.Model(inputs=inp, outputs=[det_boxes, det_classes, det_scores, num_det])
 
 
 def convert_to_tflite(trained_model):
-    """Export as TFLite with 4-tensor SSD output format.
+    """Export as TFLite with the 4-tensor SSD output format MediaPipe expects.
 
-    MediaPipe ObjectDetector expects outputs in this exact order:
+    Output order after the flatbuffer fix:
       0: detection_boxes    [1, N, 4]
       1: detection_classes  [1, N]
       2: detection_scores   [1, N]
       3: num_detections     [1]
-
-    Steps:
-      1. Wrap trained model in a Keras model with 4 outputs
-      2. Convert with from_keras_model (preserves weights)
-      3. Patch flatbuffer subgraph.outputs to enforce correct order
     """
     import tensorflow as tf
     from tensorflow.lite.tools import flatbuffer_utils
@@ -747,37 +671,30 @@ def convert_to_tflite(trained_model):
 
     wrapper = _build_keras_wrapper(trained_model)
 
-    # Verify Keras wrapper works
     test_input = np.random.rand(1, INPUT_SIZE, INPUT_SIZE, 3).astype(np.float32)
     test_out = wrapper(test_input)
-    print(f"Wrapper test: boxes={test_out[0].numpy().flatten()[:4]}, "
-          f"score={test_out[2].numpy().flatten()[0]:.4f}")
+    print(f"Wrapper test: boxes[0]={test_out[0].numpy().flatten()[:4]}, "
+          f"top_score={test_out[2].numpy().flatten()[0]:.4f}, "
+          f"num_det={test_out[3].numpy().flatten()[0]:.0f}")
 
     converter = tf.lite.TFLiteConverter.from_keras_model(wrapper)
     converter.optimizations = [tf.lite.Optimize.DEFAULT]
     converter.target_spec.supported_types = [tf.float16]
+    # Keep strictly to TFLite builtins — fail loudly if anything needs Flex,
+    # because MediaPipe ObjectDetector on Android has no Flex delegate.
+    converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
     tflite_bytes = bytearray(converter.convert())
 
     # --- Fix output tensor order in the flatbuffer ---
     model_obj = flatbuffer_utils.read_model_from_bytearray(tflite_bytes)
     subgraph = model_obj.subgraphs[0]
 
-    # Identify each output tensor by shape: [1,1,4]=boxes, others by name
     output_indices = list(subgraph.outputs)
-    tensor_info = []
-    for idx in output_indices:
-        t = subgraph.tensors[idx]
-        shape = tuple(t.shape)
-        tensor_info.append((idx, shape, t.name))
+    tensor_info = [(idx, tuple(subgraph.tensors[idx].shape)) for idx in output_indices]
 
-    # Classify outputs by shape:
-    #   [1, N, 4] → boxes (pos 0)
-    #   [1]       → num_detections (pos 3)
-    #   [1, N]    → classes (pos 1) and scores (pos 2)
-    boxes_idx = None
-    num_det_idx = None
-    flat_indices = []  # 2D tensors: classes and scores
-    for idx, shape, name in tensor_info:
+    boxes_idx = num_det_idx = None
+    flat_indices = []
+    for idx, shape in tensor_info:
         if len(shape) == 3 and shape[-1] == 4:
             boxes_idx = idx
         elif len(shape) == 1:
@@ -785,20 +702,15 @@ def convert_to_tflite(trained_model):
         else:
             flat_indices.append(idx)
 
-    # Deduplicate the 2D tensors
-    seen = set()
-    unique_flat = []
+    seen, unique_flat = set(), []
     for idx in flat_indices:
         if idx not in seen:
             seen.add(idx)
             unique_flat.append(idx)
-
-    # classes and scores: preserve their relative order from the converter
     if len(unique_flat) >= 2:
         classes_idx, scores_idx = unique_flat[0], unique_flat[1]
     else:
-        classes_idx = unique_flat[0]
-        scores_idx = unique_flat[0]
+        classes_idx = scores_idx = unique_flat[0]
 
     desired_order = [boxes_idx, classes_idx, scores_idx, num_det_idx]
     print(f"Reordering outputs: {output_indices} -> {desired_order}")
@@ -811,7 +723,6 @@ def convert_to_tflite(trained_model):
         f.write(tflite_fixed)
     print(f"Raw TFLite saved: {raw_path} ({len(tflite_fixed) / 1024 / 1024:.2f} MB)")
 
-    # Verify inference works
     interp = tf.lite.Interpreter(model_content=bytes(tflite_fixed))
     interp.allocate_tensors()
     print("TFLite output tensors (after fix):")
@@ -821,8 +732,7 @@ def convert_to_tflite(trained_model):
     interp.set_tensor(interp.get_input_details()[0]["index"], test_input)
     interp.invoke()
     for i, d in enumerate(interp.get_output_details()):
-        val = interp.get_tensor(d["index"])
-        print(f"  [{i}] value={val.flatten()}")
+        print(f"  [{i}] value={interp.get_tensor(d['index']).flatten()}")
 
     return raw_path
 
@@ -832,7 +742,7 @@ def convert_to_tflite(trained_model):
 # ---------------------------------------------------------------------------
 
 def _patch_mediapipe_cc():
-    """Create stub for missing mediapipe.tasks.cc C++ extension on Windows."""
+    """Create stub for the missing mediapipe.tasks.cc C++ extension on Windows."""
     stub = types.ModuleType(
         "mediapipe.tasks.cc.metadata.python._pywrap_metadata_version"
     )
@@ -850,17 +760,7 @@ def _patch_mediapipe_cc():
 
 
 def add_mediapipe_metadata(raw_tflite_path):
-    """Add MediaPipe ObjectDetector metadata to the TFLite model.
-
-    After flatbuffer patching, outputs are in the correct order:
-      0: detection_boxes   [1,1,4]
-      1: detection_classes  [1,1]
-      2: detection_scores   [1,1]
-      3: num_detections     [1,1]
-
-    The high-level create_for_models_with_nms() sorts by internal tensor
-    index which STILL won't match, so we build metadata manually.
-    """
+    """Add MediaPipe ObjectDetector metadata to the TFLite model."""
     _patch_mediapipe_cc()
 
     from mediapipe.tasks.python.metadata.metadata_writers import (
@@ -872,44 +772,32 @@ def add_mediapipe_metadata(raw_tflite_path):
     with open(raw_tflite_path, "rb") as f:
         model_buf = bytearray(f.read())
 
-    # Write label file
     labels = ["license_plate"]
     label_file_path = os.path.join(EXPORT_DIR, "labels.txt")
     with open(label_file_path, "w") as f:
         f.write("\n".join(labels))
 
-    label_files = [metadata_info.LabelFileMd(
-        file_path=label_file_path, locale="en",
-    )]
-
+    label_files = [metadata_info.LabelFileMd(file_path=label_file_path, locale="en")]
     content_range = metadata_info.ValueRangeMd(min_value=2, max_value=2)
 
     location_md = metadata_info.LocationTensorMd(
-        name="location",
-        description="The locations of the detected boxes.",
+        name="location", description="The locations of the detected boxes.",
         content_range_md=content_range,
     )
     category_md = metadata_info.CategoryTensorMd(
-        name="category",
-        description="The categories of the detected boxes.",
-        label_files=label_files,
-        content_range_md=content_range,
+        name="category", description="The categories of the detected boxes.",
+        label_files=label_files, content_range_md=content_range,
     )
     score_md = metadata_info.ClassificationTensorMd(
-        name="score",
-        description="The scores of the detected boxes.",
+        name="score", description="The scores of the detected boxes.",
         content_range_md=content_range,
     )
     number_md = metadata_info.TensorMd(
-        name="number of detections",
-        description="The number of the detected boxes.",
+        name="number of detections", description="The number of the detected boxes.",
     )
 
-    # Build writer and assign metadata in output-position order
     writer = metadata_writer.MetadataWriter(model_buf)
-    writer.add_general_info(
-        "ObjectDetector", "Detect license plates in images.",
-    )
+    writer.add_general_info("ObjectDetector", "Detect license plates in images.")
     writer.add_image_input([127.5], [127.5])
 
     output_mds = [location_md, category_md, score_md, number_md]
@@ -922,8 +810,6 @@ def add_mediapipe_metadata(raw_tflite_path):
         name="detection_result",
         tensor_names=[md.name for md in output_mds[:3]],
     )]
-
-    # Load the label file into the populator so it gets embedded in the TFLite
     writer._associated_files = [label_file_path]
 
     model_with_metadata, json_content = writer.populate()
@@ -956,7 +842,6 @@ if __name__ == "__main__":
         print(f"\nWarning: could not add MediaPipe metadata: {e}")
         print("The raw TFLite model is still available at:")
         print(f"  {raw_path}")
-        # Copy as model.tflite anyway
         fallback = os.path.join(EXPORT_DIR, "model.tflite")
         shutil.copy2(raw_path, fallback)
         print(f"  Copied to: {fallback}")

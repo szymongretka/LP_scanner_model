@@ -18,6 +18,13 @@ MODEL_PATH = os.path.join(PROJECT_DIR, "exported_model", "model.tflite")
 TEST_DIR = os.path.join(PROJECT_DIR, "data", "test")
 OUTPUT_DIR = os.path.join(PROJECT_DIR, "data", "test_results")
 INPUT_SIZE = 256
+# Display/keep threshold. The model's real plates score high (>=0.89 on the
+# test set) while false positives (badges, road, etc.) top out around ~0.75, so
+# a threshold in that gap cleanly separates them. The exported model still emits
+# everything above its in-graph floor (EXPORT_SCORE_THRESH=0.2); this is the
+# visualisation/keep cutoff. On Android, set MediaPipe ObjectDetector's score
+# threshold to a similar value.
+DISPLAY_THRESHOLD = 0.8
 
 
 def load_interpreter(model_path: str) -> tf.lite.Interpreter:
@@ -106,7 +113,7 @@ def draw_detections(image_bgr: np.ndarray, boxes: np.ndarray,
 
 
 def process_image(interp: tf.lite.Interpreter, image_path: str,
-                  score_threshold: float = 0.3) -> str:
+                  score_threshold: float = DISPLAY_THRESHOLD) -> str:
     """Run detection on one image, save annotated result, return output path."""
     img = cv2.imread(image_path)
     if img is None:
@@ -116,14 +123,21 @@ def process_image(interp: tf.lite.Interpreter, image_path: str,
     tensor, scale, pad_x, pad_y = preprocess(img)
     boxes, scores = run_inference(interp, tensor)
 
-    best_score = float(scores[0]) if len(scores) > 0 else 0.0
-    best_box   = boxes[0] if len(boxes) > 0 else [0, 0, 0, 0]
-    ymin_n, xmin_n, ymax_n, xmax_n = best_box
-    x1 = int((xmin_n * INPUT_SIZE - pad_x) / scale)
-    y1 = int((ymin_n * INPUT_SIZE - pad_y) / scale)
-    x2 = int((xmax_n * INPUT_SIZE - pad_x) / scale)
-    y2 = int((ymax_n * INPUT_SIZE - pad_y) / scale)
-    print(f"  score={best_score:.4f}  box=[x1={x1}, y1={y1}, x2={x2}, y2={y2}]")
+    # Report every detection above the display threshold (multi-plate model).
+    n_kept = 0
+    for box, score in zip(boxes, scores):
+        if float(score) < score_threshold:
+            continue
+        ymin_n, xmin_n, ymax_n, xmax_n = box
+        x1 = int((xmin_n * INPUT_SIZE - pad_x) / scale)
+        y1 = int((ymin_n * INPUT_SIZE - pad_y) / scale)
+        x2 = int((xmax_n * INPUT_SIZE - pad_x) / scale)
+        y2 = int((ymax_n * INPUT_SIZE - pad_y) / scale)
+        print(f"  det score={float(score):.4f}  box=[x1={x1}, y1={y1}, x2={x2}, y2={y2}]")
+        n_kept += 1
+    if n_kept == 0:
+        top = float(scores[0]) if len(scores) > 0 else 0.0
+        print(f"  no detections above {score_threshold:.2f} (top score={top:.4f})")
 
     annotated = draw_detections(img, boxes, scores, scale, pad_x, pad_y,
                                 score_threshold)
