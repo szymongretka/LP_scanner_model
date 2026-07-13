@@ -1,7 +1,7 @@
 """Train a multi-object license plate detector and export as MediaPipe-compatible TFLite.
 
 Anchor-free, dense FCOS-style single-class detector:
-  1. MobileNetV2 backbone + a 32x32 detection feature map (mini-FPN).
+  1. MobileNetV2 backbone + a 96x96 detection feature map (mini-FPN).
   2. Per-cell head: objectness + box geometry; every cell inside a plate is a
      positive that regresses that plate's box (robust on small datasets — a big
      plate gives many positive cells, not one fragile centre peak).
@@ -35,25 +35,25 @@ EXPORT_DIR = os.path.join(PROJECT_DIR, "exported_model")
 
 SEED = 42
 TRAIN_RATIO = 0.8  # 80% train / 20% val — enables EarlyStopping on real val data
-# Model input resolution. Raised 256→512 (coordinated MODEL_CONTRACT change: the
-# Android side must letterbox to 512 as well) so small/distant plates — the
+# Model input resolution. Raised 512→768 (coordinated MODEL_CONTRACT change: the
+# Android side must letterbox to 768 as well) so small/distant plates — the
 # dominant case when reading cars tens of metres away — land on enough pixels to
 # be resolved. At 256, 57% of annotated plates were <16 px wide and 18% sub-cell
-# (<8 px); at 512 they shift into the learnable 16–48 px range. ~4× the inference
-# cost of 256.
-INPUT_SIZE = 512
+# (<8 px); each resolution bump pushes more of them into the learnable range. 768
+# costs ~2.25× the inference of 512 (~9 GMAC vs ~4).
+INPUT_SIZE = 768
 NUM_CLASSES = 1  # license_plate
 LABEL_NAME = "license_plate"
 EPOCHS = 300
-BATCH_SIZE = 8  # if the GPU OOMs at 512×512, lower to 4
+BATCH_SIZE = 4  # 768×768 uses ~2.25× the memory of 512; drop to 2 if the GPU OOMs
 LEARNING_RATE = 1e-3
-# Detection grid resolution. The backbone is 16x16 for 512x512 input; we upsample
-# ×4 (fused with a stride-8 skip) to 64x64 = 8 px/cell so small/distant plates
-# span resolvable cells.  Each cell predicts one candidate box. GRID scales with
-# INPUT_SIZE to hold 8 px/cell — the tuned sweet spot. (GRID=64 at the OLD 256
-# input previously failed via 4× worse fg/bg imbalance; at 512 each plate is 2×
-# larger too, so the positive/negative-cell ratio is preserved.)
-GRID = 64
+# Detection grid resolution. The backbone is 24x24 for 768x768 input; we upsample
+# ×4 (fused with a stride-8 skip) to 96x96 = 8 px/cell so small/distant plates
+# span resolvable cells.  Each cell predicts one candidate box. GRID must equal
+# INPUT_SIZE/8 (the actual fused feature-map size) to hold 8 px/cell — the tuned
+# sweet spot — otherwise the target/prediction shapes disagree. Raising the input
+# scales plates up too, so the positive/negative-cell ratio is preserved.
+GRID = 96
 # Max detections returned by the exported model (after IoU-NMS).
 MAX_DETECTIONS = 10
 # IoU-NMS settings used in the exported graph to merge the many overlapping
@@ -73,7 +73,9 @@ TARGET_BOX_MARGIN = 0.05
 # IGNORE in the targets — excluded from the objectness loss (counted as neither a
 # positive nor background) — so the model neither learns to fire on tiny dark
 # smudges (the main source of the "random fragment" false positives) nor is
-# penalised for missing them. ~9% of annotated plates fall below this at 512.
+# penalised for missing them. The 12/4 px floor is absolute input pixels, so a
+# higher INPUT_SIZE rescues more real plates (fewer fall below it): ~9% fell
+# below at 512, fewer at 768.
 IGNORE_MIN_W = 12.0 / INPUT_SIZE
 IGNORE_MIN_H = 4.0 / INPUT_SIZE
 IGNORE_VALUE = -1.0  # sentinel written into the score target for ignored cells
@@ -330,8 +332,8 @@ def augment_batch(images, boxes_list, multiplier=15):
     """Generate multiplier * len(images) augmented samples + originals.
 
     Fills a single pre-allocated array rather than building a Python list and
-    calling np.array() on it — at 512×512 the batch is ~4 GB, and the list route
-    briefly holds two copies (~8 GB peak) which can OOM the host before training
+    calling np.array() on it — at 768×768 the batch is ~9 GB, and the list route
+    briefly holds two copies (~18 GB peak) which can OOM the host before training
     even starts. Augmentation order (hence the RNG sequence) is unchanged, so the
     result is identical and still deterministic.
     """
@@ -448,7 +450,7 @@ def _decode_boxes(geo):
 
 
 def build_model():
-    """MobileNetV2 backbone + 64x64 per-cell detection head (at 512x512 input).
+    """MobileNetV2 backbone + 96x96 per-cell detection head (at 768x768 input).
 
     Outputs (named, for the loss dict):
       score — [B, G, G, 1] sigmoid objectness heatmap
@@ -464,23 +466,23 @@ def build_model():
     for layer in backbone.layers[:100]:
         layer.trainable = False
 
-    x = backbone.output  # [B, 16, 16, 1280]
+    x = backbone.output  # [B, 24, 24, 1280]
     x = tf.keras.layers.Conv2D(256, 3, padding="same", activation="relu")(x)
     x = tf.keras.layers.BatchNormalization()(x)
     x = tf.keras.layers.Conv2D(128, 3, padding="same", activation="relu")(x)
-    feat = tf.keras.layers.BatchNormalization()(x)  # [B, 16, 16, 128]
+    feat = tf.keras.layers.BatchNormalization()(x)  # [B, 24, 24, 128]
 
     # Mini-FPN: fuse deep semantics (×4 upsample) with a stride-8 skip so the
-    # 64x64 map carries real high-resolution detail (8 px/cell) — essential for
+    # 96x96 map carries real high-resolution detail (8 px/cell) — essential for
     # localising small/distant plates that span only a couple of cells.
-    skip = backbone.get_layer("block_6_expand_relu").output  # [B, 64, 64, 192]
+    skip = backbone.get_layer("block_6_expand_relu").output  # [B, 96, 96, 192]
     deep_up = tf.keras.layers.UpSampling2D(size=4, interpolation="bilinear")(feat)
     skip_red = tf.keras.layers.Conv2D(64, 1, activation="relu")(skip)
     fused = tf.keras.layers.Concatenate()([deep_up, skip_red])
     fused = tf.keras.layers.Conv2D(128, 3, padding="same", activation="relu")(fused)
     fused = tf.keras.layers.BatchNormalization()(fused)
     fused = tf.keras.layers.Conv2D(128, 3, padding="same", activation="relu")(fused)
-    fused = tf.keras.layers.BatchNormalization()(fused)  # [B, 64, 64, 128]
+    fused = tf.keras.layers.BatchNormalization()(fused)  # [B, 96, 96, 128]
 
     # Objectness heatmap. Bias init negative so early training starts with low
     # scores (most cells are background) — stabilises the focal loss.

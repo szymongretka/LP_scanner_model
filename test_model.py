@@ -17,7 +17,7 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(PROJECT_DIR, "exported_model", "model.tflite")
 TEST_DIR = os.path.join(PROJECT_DIR, "data", "test")
 OUTPUT_DIR = os.path.join(PROJECT_DIR, "data", "test_results")
-INPUT_SIZE = 512  # must match main.py (coordinated with the Android letterbox size)
+INPUT_SIZE = 768  # must match main.py (coordinated with the Android letterbox size)
 # Display/keep threshold. Real plates score high while false positives (badges,
 # road, text) score lower, so a threshold in the gap separates them. The exported
 # model still emits everything above its in-graph floor (EXPORT_SCORE_THRESH=0.2);

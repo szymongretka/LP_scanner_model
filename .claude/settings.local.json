@@ -20,7 +20,10 @@
       "Bash(python \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/a45e8325-0a59-48ad-b700-8a92f7461683/scratchpad/analyze512.py\")",
       "Bash(python \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/a45e8325-0a59-48ad-b700-8a92f7461683/scratchpad/smoke.py\")",
       "Bash(grep -vE \"^\\\\s*$\")",
-      "Bash(PYTHONPATH=\"C:/Users/szymo/PycharmProjects/PythonProject\" python \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/a45e8325-0a59-48ad-b700-8a92f7461683/scratchpad/smoke.py\")"
+      "Bash(PYTHONPATH=\"C:/Users/szymo/PycharmProjects/PythonProject\" python \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/a45e8325-0a59-48ad-b700-8a92f7461683/scratchpad/smoke.py\")",
+      "Bash(./.venv/Scripts/python.exe \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/9ac714fb-12c2-4960-ac06-4de2dd7aea00/scratchpad/smoke_768.py\")",
+      "Bash(PYTHONPATH=\"C:/Users/szymo/PycharmProjects/PythonProject\" ./.venv/Scripts/python.exe \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/9ac714fb-12c2-4960-ac06-4de2dd7aea00/scratchpad/smoke_768.py\")",
+      "Bash(PYTHONPATH=\"C:/Users/szymo/PycharmProjects/PythonProject\" ./.venv/Scripts/python.exe \"C:/Users/szymo/AppData/Local/Temp/claude/C--Users-szymo-PycharmProjects-PythonProject/9ac714fb-12c2-4960-ac06-4de2dd7aea00/scratchpad/smoke_export_768.py\")"
     ]
   }
 }
